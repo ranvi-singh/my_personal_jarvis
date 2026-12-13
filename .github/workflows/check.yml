@@ -1,0 +1,142 @@
+name: TCF Dec-Jan check
+on:
+  schedule:
+    - cron: "3,13,23,33,43,53 * * * *"
+  workflow_dispatch:
+permissions:
+  issues: write
+concurrency:
+  group: tcf
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Check GBLC
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOPIC: ${{ secrets.NTFY_TOPIC }}
+          MANUAL: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          npm init -y > /dev/null
+          npm install --silent playwright-core
+          cat > check.mjs <<'ENDOFSCRIPT'
+          import { chromium } from "playwright-core";
+          const PAGE = process.env.PAGE || "https://gblc.ca/en/tests/tcf-canada";
+          const BOOK = "https://gblc.ca/en/book-now/choose-date";
+          const NTFY = process.env.NTFY || "https://ntfy.sh";
+          const topic = (process.env.TOPIC || "").trim();
+          const manual = process.env.MANUAL === "true";
+          const API = `${process.env.GITHUB_API_URL}/repos/${process.env.GITHUB_REPOSITORY}/issues`;
+          const OWNER = process.env.GITHUB_REPOSITORY_OWNER;
+
+          // Runs inside the page: reads the TCF Canada session dates.
+          function readDates() {
+            const M = "jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec";
+            const MONTHS = M.split("|");
+            const DATE = new RegExp(
+              `(\\d{1,2})(?:st|nd|rd|th)?[\\s,]*(${M})[a-z]*\\.?(?:[\\s,]*(20\\d\\d))?` +
+              `|\\b(${M})[a-z]*\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?!\\d)(?:[\\s,]*(20\\d\\d))?` +
+              `|(20\\d\\d)-(\\d\\d)-(\\d\\d)`, "gi");
+            // A date right after one of these words is not the exam date.
+            const NOT_EXAM = /(results?(\s+date)?|deadline|expected|updated)[\s:.\-]*((mon|tue|wed|thu|fri|sat|sun)[a-z]*)?[\s,:]*(\d{1,2}:\d\d\s*([ap]m)?)?[\s,\-]*((mon|tue|wed|thu|fri|sat|sun)[a-z]*)?[\s,]*$/i;
+            const TYPE = /\b(TCF|TEF|TEFAQ|DELF|DALF|IELTS|CELPIP|PTE)\b[\s-]*(Canada|Qu[eé]bec|IRN|TP)?/gi;
+            const FULL = /sold\s*out|fully\s*booked|no\s+(seats?|spots?|places?)|\bfull\b|unavailable|registration\s+closed/i;
+
+            function scan() {
+              const nodes = [];
+              let text = "";
+              const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+              while (w.nextNode()) {
+                const n = w.currentNode, t = n.nodeValue.replace(/\s+/g, " ").trim();
+                if (!t || n.parentElement.closest("script,style,noscript,template")) continue;
+                nodes.push({ n, s: text.length });
+                text += t + " ";
+              }
+              const nodeAt = i => { let r = nodes[0]; for (const x of nodes) { if (x.s > i) break; r = x; } return r.n; };
+              const types = [...text.matchAll(TYPE)];
+              const all = [];
+              for (const m of text.matchAll(DATE)) {
+                if (NOT_EXAM.test(text.slice(Math.max(0, m.index - 80), m.index))) continue;
+                const day = +(m[1] || m[5] || m[9]);
+                const mon = m[8] ? +m[8] : MONTHS.indexOf((m[2] || m[4]).toLowerCase()) + 1;
+                const year = +(m[3] || m[6] || m[7] || 0);
+                if (day < 1 || day > 31) continue;
+                all.push({ day, mon, year, at: m.index, node: nodeAt(m.index) });
+              }
+              const onTcfPage = location.pathname.includes("/tests/tcf-canada");
+              const sessions = [];
+              for (const d of all) {
+                const near = types.filter(t => t.index < d.at).pop();
+                const isTcf = near && /^tcf[\s-]*canada/i.test(near[0]);
+                if (!isTcf && !(onTcfPage && (!near || d.at - near.index > 300))) continue;
+                // Card = biggest parent that holds only this one session date.
+                let card = d.node.parentElement;
+                while (card.parentElement && card.parentElement !== document.body &&
+                       !all.some(o => o !== d && card.parentElement.contains(o.node))) card = card.parentElement;
+                const one = all.length > 1 ? card.textContent.replace(/\s+/g, " ") : "";
+                const time = (text.slice(Math.max(0, d.at - 60), d.at + 60).match(/\d{1,2}:\d\d\s*[AP]M/i) || [""])[0];
+                sessions.push({ day: d.day, mon: d.mon, year: d.year, time, full: FULL.test(one) });
+              }
+              return sessions;
+            }
+
+            return scan();
+          }
+
+          async function gh(method, url, data) {
+            const r = await fetch(url, { method, body: data && JSON.stringify(data),
+              headers: { Authorization: `Bearer ${process.env.GH_TOKEN}`, Accept: "application/vnd.github+json" } });
+            if (!r.ok) throw new Error(`GitHub ${r.status}: ${await r.text()}`);
+            return r.json();
+          }
+
+          // Opening an issue assigned to you makes GitHub email you. Phone alert (ntfy) is optional.
+          async function alertMe(title, body) {
+            await gh("POST", API, { title, body: `@${OWNER} ${body}
+
+          Book here: ${BOOK}`, assignees: [OWNER] });
+            if (topic) await fetch(`${NTFY}/${topic}`, { method: "POST", body, headers: { Title: title.split(":")[0], Priority: "urgent", Click: BOOK } })
+              .catch(e => console.error(e.message));
+          }
+
+          async function load() {
+            const browser = await chromium.launch({ channel: "chrome", args: (process.env.ARGS || "").split(" ").filter(Boolean) });
+            try {
+              const page = await browser.newPage();
+              await page.goto(PAGE, { waitUntil: "domcontentloaded", timeout: 45000 });
+              let prev = "";
+              for (let i = 0; i < 15; i++) {
+                await page.waitForTimeout(2000);
+                const s = await page.evaluate(readDates), sig = JSON.stringify(s);
+                if (s.length && sig === prev) return s;
+                prev = sig;
+              }
+              return [];
+            } finally { await browser.close(); }
+          }
+
+          let sessions = [];
+          for (let i = 0; i < 2 && !sessions.length; i++)
+            sessions = await load().catch(e => { console.error(e.message); return []; });
+
+          if (!sessions.length) {
+            console.error("Could not read any TCF Canada dates.");
+            if (manual) await alertMe("Test FAILED", "GitHub cannot read the GBLC page. Do not rely on this backup.");
+            process.exit(1);
+          }
+          const N = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+          const label = s => `${s.day} ${N[s.mon]} ${s.year || ""} ${s.time}`.replace(/\s+/g, " ").trim();
+          sessions.sort((a, b) => a.year - b.year || a.mon - b.mon || a.day - b.day);
+          const today = new Date(new Date().toLocaleString("en-US", { timeZone: "America/Toronto" }));
+          const want = s => s.mon === 1 ? (!s.year || s.year === 2027)
+            : s.mon === 12 && (!s.year || s.year === 2026) && (today.getFullYear() < 2026 || s.day >= today.getDate());
+          const jan = [...new Set(sessions.filter(s => want(s) && !s.full).map(label))];
+          console.log(`Saw ${sessions.length} dates. Earliest: ${label(sessions[0])}. Dec/Jan open: ${jan.join(", ") || "none"}`);
+          const title = "TCF DATE FOUND: " + jan.join(", ");
+          const old = (await gh("GET", API + "?state=open&per_page=100")).filter(i => i.title.startsWith("TCF DATE FOUND"));
+          if (jan.length && !old.some(i => i.title === title)) await alertMe(title, "December/January date open. Book NOW: " + jan.join(", "));
+          for (const i of old) if (i.title !== title) await gh("PATCH", `${API}/${i.number}`, { state: "closed" });  // date gone: can alert again later
+          if (manual && !jan.length) await alertMe("Test OK", `The backup works. No December/January date yet. Saw ${sessions.length} dates. Earliest: ${label(sessions[0])}.`);
+          ENDOFSCRIPT
+          node check.mjs
