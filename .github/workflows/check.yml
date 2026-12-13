@@ -15,13 +15,16 @@ jobs:
       - name: Check GBLC
         env:
           GH_TOKEN: ${{ github.token }}
+          MAIL_USER: ${{ secrets.GMAIL_ADDRESS }}
+          MAIL_PASS: ${{ secrets.GMAIL_APP_PASSWORD }}
           TOPIC: ${{ secrets.NTFY_TOPIC }}
           MANUAL: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
           npm init -y > /dev/null
-          npm install --silent playwright-core
+          npm install --silent playwright-core nodemailer
           cat > check.mjs <<'ENDOFSCRIPT'
           import { chromium } from "playwright-core";
+          import nodemailer from "nodemailer";
           const PAGE = process.env.PAGE || "https://gblc.ca/en/tests/tcf-canada";
           const BOOK = "https://gblc.ca/en/book-now/choose-date";
           const NTFY = process.env.NTFY || "https://ntfy.sh";
@@ -29,6 +32,18 @@ jobs:
           const manual = process.env.MANUAL === "true";
           const API = `${process.env.GITHUB_API_URL}/repos/${process.env.GITHUB_REPOSITORY}/issues`;
           const OWNER = process.env.GITHUB_REPOSITORY_OWNER;
+          const MAIL_USER = (process.env.MAIL_USER || "").trim();
+          const MAIL_PASS = (process.env.MAIL_PASS || "").replace(/\s/g, "");
+
+          // Sends the alert from your Gmail to your Gmail. Only these alerts, nothing else.
+          async function mail(title, body) {
+            if (!MAIL_USER || !MAIL_PASS) return "not set up";
+            const t = nodemailer.createTransport(process.env.SMTP_HOST
+              ? { host: process.env.SMTP_HOST, port: +process.env.SMTP_PORT, secure: false, ignoreTLS: true, auth: { user: MAIL_USER, pass: MAIL_PASS } }
+              : { host: "smtp.gmail.com", port: 465, secure: true, auth: { user: MAIL_USER, pass: MAIL_PASS } });
+            await t.sendMail({ from: MAIL_USER, to: MAIL_USER, subject: title, text: `${body}\n\nBook here: ${BOOK}` });
+            return "sent to your personal email";
+          }
 
           // Runs inside the page: reads the TCF Canada session dates.
           function readDates() {
@@ -76,7 +91,7 @@ jobs:
                        !all.some(o => o !== d && card.parentElement.contains(o.node))) card = card.parentElement;
                 const one = all.length > 1 ? card.textContent.replace(/\s+/g, " ") : "";
                 const time = (text.slice(Math.max(0, d.at - 60), d.at + 60).match(/\d{1,2}:\d\d\s*[AP]M/i) || [""])[0];
-                sessions.push({ day: d.day, mon: d.mon, year: d.year, time, full: FULL.test(one) });
+                sessions.push({ day: d.day, mon: d.mon, year: d.year, time, full: FULL.test(one), vis: d.node.parentElement.getClientRects().length > 0, ctx: text.slice(Math.max(0, d.at - 70), d.at + 16).trim() });
               }
               return sessions;
             }
@@ -93,9 +108,10 @@ jobs:
 
           // Opening an issue assigned to you makes GitHub email you. Phone alert (ntfy) is optional.
           async function alertMe(title, body) {
-            await gh("POST", API, { title, body: `@${OWNER} ${body}
-
-          Book here: ${BOOK}`, assignees: [OWNER] });
+            let m;
+            try { m = await mail(title, body); } catch (e) { m = "FAILED: " + String(e.message).slice(0, 200); }
+            console.log("Personal email: " + m);
+            await gh("POST", API, { title, body: `@${OWNER} ${body}\n\nBook here: ${BOOK}\n\nPersonal email: ${m}`, assignees: [OWNER] });
             if (topic) await fetch(`${NTFY}/${topic}`, { method: "POST", body, headers: { Title: title.split(":")[0], Priority: "urgent", Click: BOOK } })
               .catch(e => console.error(e.message));
           }
@@ -127,16 +143,20 @@ jobs:
           }
           const N = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
           const label = s => `${s.day} ${N[s.mon]} ${s.year || ""} ${s.time}`.replace(/\s+/g, " ").trim();
-          sessions.sort((a, b) => a.year - b.year || a.mon - b.mon || a.day - b.day);
           const today = new Date(new Date().toLocaleString("en-US", { timeZone: "America/Toronto" }));
-          const want = s => s.mon === 1 ? (!s.year || s.year === 2027)
-            : s.mon === 12 && (!s.year || s.year === 2026) && (today.getFullYear() < 2026 || s.day >= today.getDate());
+          today.setHours(0, 0, 0, 0);
+          const past = s => s.year && new Date(s.year, s.mon - 1, s.day) < today;   // old dates cannot be booked
+          const all = sessions;
+          sessions = all.filter(s => !past(s)).sort((a, b) => (a.year || 9999) - (b.year || 9999) || a.mon - b.mon || a.day - b.day);
+          const first = sessions[0] ? label(sessions[0]) : "none";
+          const want = s => s.mon === 1 ? (!s.year || s.year === 2027) : s.mon === 12 && (!s.year || s.year === 2026);
           const jan = [...new Set(sessions.filter(s => want(s) && !s.full).map(label))];
-          console.log(`Saw ${sessions.length} dates. Earliest: ${label(sessions[0])}. Dec/Jan open: ${jan.join(", ") || "none"}`);
+          console.log(`Saw ${all.length} dates, ${sessions.length} upcoming. Earliest upcoming: ${first}. Dec/Jan open: ${jan.join(", ") || "none"}`);
+          const list = all.slice(0, 120).map(s => `- ${label(s)}${past(s) ? " (past)" : ""}${s.vis ? "" : " (hidden)"}${s.full ? " (full)" : ""}: ...${s.ctx.replace(/[\s|*_#\[\]<>`@]+/g, " ")}`).join("\n");
           const title = "TCF DATE FOUND: " + jan.join(", ");
           const old = (await gh("GET", API + "?state=open&per_page=100")).filter(i => i.title.startsWith("TCF DATE FOUND"));
           if (jan.length && !old.some(i => i.title === title)) await alertMe(title, "December/January date open. Book NOW: " + jan.join(", "));
           for (const i of old) if (i.title !== title) await gh("PATCH", `${API}/${i.number}`, { state: "closed" });  // date gone: can alert again later
-          if (manual && !jan.length) await alertMe("Test OK", `The backup works. No December/January date yet. Saw ${sessions.length} dates. Earliest: ${label(sessions[0])}.`);
+          if (manual && !jan.length) await alertMe("Test OK", `The backup works. No December/January date yet. Upcoming dates: ${sessions.length}. Earliest upcoming: ${first}.\n\nAll ${all.length} dates it read (for checking):\n${list}`);
           ENDOFSCRIPT
           node check.mjs
