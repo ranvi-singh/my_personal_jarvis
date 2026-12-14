@@ -3,10 +3,15 @@ on:
   schedule:
     - cron: "3,13,23,33,43,53 * * * *"
   workflow_dispatch:
+    inputs:
+      auto:
+        description: "Leave this as no"
+        default: "no"
 permissions:
   issues: write
 concurrency:
   group: tcf
+  cancel-in-progress: false
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -18,7 +23,7 @@ jobs:
           MAIL_USER: ${{ secrets.GMAIL_ADDRESS }}
           MAIL_PASS: ${{ secrets.GMAIL_APP_PASSWORD }}
           TOPIC: ${{ secrets.NTFY_TOPIC }}
-          MANUAL: ${{ github.event_name == 'workflow_dispatch' }}
+          MANUAL: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.auto != 'yes' }}
         run: |
           npm init -y > /dev/null
           npm install --silent playwright-core nodemailer
@@ -157,6 +162,16 @@ jobs:
           const old = (await gh("GET", API + "?state=open&per_page=100")).filter(i => i.title.startsWith("TCF DATE FOUND"));
           if (jan.length && !old.some(i => i.title === title)) await alertMe(title, "December/January date open. Book NOW: " + jan.join(", "));
           for (const i of old) if (i.title !== title) await gh("PATCH", `${API}/${i.number}`, { state: "closed" });  // date gone: can alert again later
+          // Proof of life: a "Still checking" message every 4 hours, only between 8 AM and 10 PM Toronto time.
+          if (!manual && !jan.length) {
+            const hour = new Date(new Date().toLocaleString("en-US", { timeZone: "America/Toronto" })).getHours();
+            const beats = (await gh("GET", API + "?state=all&per_page=50")).filter(i => i.title.startsWith("Still checking"));
+            const last = Math.max(0, ...beats.map(i => Date.parse(i.created_at) || 0));
+            if (hour >= 8 && hour < 22 && Date.now() - last > 4 * 3600e3 - 10 * 60e3) {
+              await alertMe("Still checking", `Working by itself. No December/January date yet. Upcoming dates: ${sessions.length}. Earliest upcoming: ${first}.`);
+              for (const i of beats) if (i.state === "open") await gh("PATCH", `${API}/${i.number}`, { state: "closed" });
+            }
+          }
           if (manual && !jan.length) await alertMe("Test OK", `The backup works. No December/January date yet. Upcoming dates: ${sessions.length}. Earliest upcoming: ${first}.\n\nAll ${all.length} dates it read (for checking):\n${list}`);
           ENDOFSCRIPT
           node check.mjs
