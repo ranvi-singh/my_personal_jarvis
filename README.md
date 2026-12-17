@@ -1,1 +1,1 @@
-# its gonna behave my perosnalk jarvis and tell me the one of the things i want to do... still making in progress 
+# its gonna behave my perosnal jarvis i am using cran-jobs for automate the code so that i cna get the available dates as spoon as it appear on my exam website and i can book the exam. i have achieved this and still making/changing something more in the  code so that it can do more
